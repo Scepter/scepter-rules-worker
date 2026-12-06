@@ -1,0 +1,58 @@
+# Build the Rust converter to wasm, test, and deploy with Wrangler.
+# Cloudflare's own Git builds have no Rust toolchain, so the Worker is deployed
+# from here instead: do not also connect this repo in the Cloudflare dashboard.
+#
+# Repository secrets: CLOUDFLARE_API_TOKEN (template "Edit Cloudflare Workers"),
+# CLOUDFLARE_ACCOUNT_ID. The Worker's own secrets (GH_TOKEN) are set once with
+# `wrangler secret put` and survive deploys.
+name: deploy
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: conv -> target
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+
+      # pretest runs build:wasm (cargo inside conv/, so simd128 from conv/.cargo/config.toml applies)
+      - run: npm test -- --run
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: scepter_conv.wasm
+          path: src/scepter_conv.wasm
+
+      # wrangler deploy runs the build command again (build:wasm); cargo is already up to date
+      - name: Deploy
+        if: github.event_name != 'pull_request'
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: deploy

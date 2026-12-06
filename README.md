@@ -21,6 +21,15 @@ npx vitest run
 npx wrangler dev
 ```
 
+## 部署（GitHub Actions）
+
+Cloudflare 自带的 Git 构建镜像没有 Rust，所以由 `.github/workflows/deploy.yml` 在 GitHub 上编译 wasm、跑测试，再用 `cloudflare/wrangler-action` 部署。不要再在 Cloudflare 面板里把这个仓库连到 Workers Builds，否则每次推送它那边都会构建失败。
+
+- 推到 `main` / `master` 时部署；PR 只编译和测试。
+- 仓库 secrets：`CLOUDFLARE_API_TOKEN`（用 "Edit Cloudflare Workers" 模板建）、`CLOUDFLARE_ACCOUNT_ID`。
+- Worker 自己的 `GH_TOKEN` 用 `npx wrangler secret put GH_TOKEN` 设一次，之后部署不会覆盖。
+- `wrangler.jsonc` 的 `name` 决定部署到哪个 Worker：要替换线上现有的那个，改成它的名字。
+
 ## 测速（本机 M 系列，`geo/geosite/classical/cn.list`，2.9 MB，11 万行）
 
 在 workerd（`wrangler dev`）里估算的每次完整转换耗时：一个请求里同步转换 N 次，用 N=20 与 N=0 的请求墙钟中位数之差除以 20（workerd 里拿不到 CPU 计时）。同一时段对比，机器有负载：
