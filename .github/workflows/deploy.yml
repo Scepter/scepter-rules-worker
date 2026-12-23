@@ -3,8 +3,7 @@
 # from here instead: do not also connect this repo in the Cloudflare dashboard.
 #
 # Repository secrets: CLOUDFLARE_API_TOKEN (template "Edit Cloudflare Workers"),
-# CLOUDFLARE_ACCOUNT_ID. The Worker's own secrets (GH_TOKEN) are set once with
-# `wrangler secret put` and survive deploys.
+# CLOUDFLARE_ACCOUNT_ID.
 name: deploy
 
 on:

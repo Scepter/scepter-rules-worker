@@ -1,146 +1,146 @@
 import { env, createExecutionContext, waitOnExecutionContext } from 'cloudflare:test';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import worker from '../src';
-import legacy from './legacy-worker.js';
-import cnSite from './fixtures/geo_geosite_classical_cn.list?raw';
-import cnIp from './fixtures/geo_geoip_classical_cn.list?raw';
-import asn from './fixtures/asn_AS13335.list?raw';
 
-const enc = new TextEncoder();
-const MIXED = [
-	'﻿# comment',
-	'DOMAIN,Example.COM',
-	'DOMAIN-SUFFIX,a.example.com\r',
-	'DOMAIN-KEYWORD,goo',
-	'DOMAIN-WILDCARD,*.x?.com',
-	"DOMAIN-REGEX,^it's,(a|b)\\.com$",
-	'IP-CIDR,10.0.0.0/8,no-resolve',
-	'IP-CIDR6,2001:db8::/32',
-	'PROCESS-NAME,foo',
-	'GEOIP,CN',
-	'DOMAIN-ſUFFIX,s.com',
-	'DOMAIN,exämple.com',
-	'B😀B😀B😀B😀B😀B😀B😀B😀B😀B😀B😀B😀B😀B😀B😀B😀B😀,x',
-	'DOMAIN,a..b',
-].join('\n');
-
-/** upstream path -> body (string | Uint8Array) or HTTP status */
-let upstream = new Map();
 afterEach(() => vi.restoreAllMocks());
-function mockUpstream() {
-	vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-		const url = new URL(typeof input === 'string' ? input : input.url);
-		const path = url.pathname.replace(/^\/MetaCubeX\/meta-rules-dat\/meta/, '');
-		const v = upstream.get(path);
-		if (v === undefined) return new Response('nf', { status: 404 });
-		if (typeof v === 'number') return new Response('x', { status: v });
-		if (v instanceof Error) throw v;
-		return new Response(v, { status: 200 });
+
+/** Mock the upstream; returns the fetched URLs with their authorization header. */
+function mock(body, init) {
+	const seen = [];
+	vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, i) => {
+		seen.push([typeof input === 'string' ? input : input.url, new Headers(i && i.headers).get('authorization')]);
+		if (body instanceof Error) throw body;
+		return new Response(body, init);
 	});
+	return seen;
 }
 
-let seq = 0;
-async function call(w, host, path, init = {}) {
+async function get(path, init) {
 	const ctx = createExecutionContext();
-	const res = await w.fetch(new Request(`https://${host}${path}?n=${seq}`, init), env, ctx);
+	const res = await worker.fetch(new Request(`https://any.test${path}`, init), env, ctx);
+	const text = new TextDecoder().decode(await res.arrayBuffer());
 	await waitOnExecutionContext(ctx);
-	const body = new Uint8Array(await res.arrayBuffer());
-	return { status: res.status, headers: [...res.headers].sort(), body };
+	return { status: res.status, headers: res.headers, text };
 }
 
-async function both(path, init) {
-	seq++;
-	const a = await call(legacy, 'legacy.test', path, init);
-	const b = await call(worker, 'wasm.test', path, init);
-	return [a, b];
-}
-
-function same([a, b]) {
-	expect(b.status).toBe(a.status);
-	expect(b.headers).toEqual(a.headers);
-	expect(b.body.length).toBe(a.body.length);
-	expect(Buffer.from(b.body).equals(Buffer.from(a.body))).toBe(true);
-	return b;
-}
-
-describe('scepter conversion matches the JS worker', () => {
-	it.each([
-		['/rules/geo/geosite/scepter/cn.yaml', '/geo/geosite/classical/cn.list', cnSite],
-		['/rules/geo/geoip/scepter/cn.yaml', '/geo/geoip/classical/cn.list', cnIp],
-		['/rules/asn/scepter/AS13335.yaml', '/asn/AS13335.list', asn],
-		['/rules/geo-lite/geosite/scepter/mixed.yaml', '/geo-lite/geosite/classical/mixed.list', MIXED],
-	])('GET %s', async (path, up, body) => {
-		upstream = new Map([[up, body]]);
-		mockUpstream();
-		const r = same(await both(path));
+describe('conversion', () => {
+	it('classical list, every supported type, with a skipped summary', async () => {
+		const seen = mock(
+			[
+				'\uFEFF# comment',
+				'DOMAIN,Example.COM',
+				'DOMAIN-SUFFIX,a.example.com\r',
+				'DOMAIN-KEYWORD,goo',
+				'DOMAIN-WILDCARD,*.x?.com',
+				"DOMAIN-REGEX,^it's,(a|b)\\.com$",
+				'IP-CIDR,10.0.0.0/8,no-resolve',
+				'IP-CIDR6,2001:db8::/32',
+				'PROCESS-NAME,foo',
+				'DOMAIN,a..b',
+			].join('\n'),
+		);
+		const r = await get('/a.com/1.list', { headers: { authorization: 'client' } });
 		expect(r.status).toBe(200);
+		expect(r.headers.get('content-type')).toBe('application/yaml; charset=utf-8');
+		expect(r.headers.get('x-scepter-skipped')).toBe('PROCESS-NAME=1, invalid=1');
+		expect(r.text).toBe(`# converted from https://a.com/1.list
+# skipped 2: unsupported types: PROCESS-NAME x1; invalid values: 1 (first: line 10 DOMAIN,a..b: empty label)
+rule-set-version: 1
+entries:
+  domain:
+    - 'example.com'
+    - '+.a.example.com'
+  domain-keyword:
+    - 'goo'
+  domain-wildcard:
+    - '*.x?.com'
+  domain-regex:
+    - '^it''s,(a|b)\\.com$'
+  ip-cidr:
+    - '10.0.0.0/8'
+    - '2001:db8::/32'
+`);
+		// client headers are not forwarded
+		expect(seen).toEqual([['https://a.com/1.list', null]]);
 	});
 
-	it('skipped header and comment', async () => {
-		upstream = new Map([['/geo/geosite/classical/m.list', MIXED]]);
-		mockUpstream();
-		const r = same(await both('/rules/geo/geosite/scepter/m.yaml'));
-		expect(r.headers.find(([k]) => k === 'x-scepter-skipped')).toBeTruthy();
+	it('bare CIDR list', async () => {
+		mock('\n# c, d\r\n1.0.0.0/8\r\n::1\n');
+		const r = await get('/a.com/ip.txt');
+		expect(r.status).toBe(200);
+		expect(r.text).toContain("    - '1.0.0.0/8'\n    - '::1/128'\n");
 	});
 
-	it('HEAD and If-None-Match', async () => {
-		upstream = new Map([['/geo/geosite/classical/m.list', MIXED]]);
-		mockUpstream();
-		same(await both("/rules/geo/geosite/scepter/m.yaml", { method: "HEAD" }));
-		const [, b] = await both("/rules/geo/geosite/scepter/m.yaml");
-		const etag = b.headers.find(([k]) => k === 'etag')[1];
-		const r = same(await both('/rules/geo/geosite/scepter/m.yaml', { headers: { 'if-none-match': `"x", ${etag}` } }));
-		expect(r.status).toBe(304);
-	});
-
-	it.each([
-		['invalid UTF-8', new Uint8Array([0x44, 0x2c, 0xff, 0x0a])],
-		['no usable entries', 'PROCESS-NAME,a\nDOMAIN,a..b\n'],
-		['too many regexes', Array.from({ length: 70 }, (_, i) => `DOMAIN-REGEX,r${i}`).join('\n')],
-		['empty', ''],
-	])('422: %s', async (_name, body) => {
-		upstream = new Map([['/geo/geosite/classical/e.list', body]]);
-		mockUpstream();
-		const r = same(await both('/rules/geo/geosite/scepter/e.yaml'));
-		expect(r.status).toBe(422);
-	});
-
-	it('404, 502 and 405', async () => {
-		upstream = new Map([['/geo/geosite/classical/s.list', 500], ['/geo/geosite/classical/t.list', new Error('boom')]]);
-		mockUpstream();
-		expect(same(await both('/rules/geo/geosite/scepter/none.yaml')).status).toBe(404);
-		expect(same(await both('/rules/geo/geosite/scepter/s.yaml')).status).toBe(502);
-		expect(same(await both('/rules/geo/geosite/scepter/t.yaml')).status).toBe(502);
-		expect(same(await both('/rules/geo/geosite/scepter/s.yaml', { method: 'POST' })).status).toBe(405);
-	});
-
-	it('serves the converted body from the edge cache', async () => {
-		upstream = new Map([['/geo/geosite/classical/c.list', 'DOMAIN,c.com']]);
-		mockUpstream();
-		const ctx = createExecutionContext();
-		const url = 'https://wasm.test/rules/geo/geosite/scepter/c.yaml?cache';
-		await worker.fetch(new Request(url), env, ctx);
-		await waitOnExecutionContext(ctx);
-		upstream = new Map();
-		const res = await worker.fetch(new Request(url), env, createExecutionContext());
-		expect(res.status).toBe(200);
-		expect(await res.text()).toContain("    - 'c.com'");
+	it('keeps port and query, but not the query in the output', async () => {
+		const seen = mock('DOMAIN,x.com');
+		const r = await get('/a.com:8443/u/a%20b.list?token=t0k');
+		expect(seen).toEqual([['https://a.com:8443/u/a%20b.list?token=t0k', null]]);
+		expect(r.status).toBe(200);
+		expect(r.text).not.toContain('t0k');
 	});
 });
 
-describe('GH_TOKEN', () => {
-	it('is only sent to raw.githubusercontent.com', async () => {
-		const seen = [];
-		vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-			seen.push([new URL(typeof input === 'string' ? input : input.url).host, new Headers(init && init.headers).get('authorization')]);
-			return new Response('DOMAIN,a.com', { status: 200 });
-		});
-		const e = { ...env, GH_TOKEN: 'secret' };
-		await worker.fetch(new Request('https://w.test/rules/geo/geosite/classical/a.list'), e, createExecutionContext());
-		await worker.fetch(new Request('https://w.test/rules/https://raw.githubusercontent.com.evil.example/x.list'), e, createExecutionContext());
-		expect(seen).toEqual([
-			['raw.githubusercontent.com', 'token secret'],
-			['raw.githubusercontent.com.evil.example', null],
-		]);
+describe('caching', () => {
+	it('serves GET, HEAD and 304 from the edge cache', async () => {
+		const seen = mock('DOMAIN,c.com');
+		const first = await get('/a.com/cache.list');
+		const etag = first.headers.get('etag');
+		expect((await get('/a.com/cache.list')).text).toBe(first.text);
+		const head = await get('/a.com/cache.list', { method: 'HEAD' });
+		expect([head.status, head.text, head.headers.get('etag')]).toEqual([200, '', etag]);
+		const same = await get('/a.com/cache.list', { headers: { 'if-none-match': `"x", ${etag}` } });
+		expect([same.status, same.text]).toEqual([304, '']);
+		expect(seen.length).toBe(1);
+	});
+
+	it('does not cache failures', async () => {
+		mock('x', { status: 500 });
+		expect((await get('/a.com/flaky.list')).status).toBe(502);
+		vi.restoreAllMocks();
+		mock('DOMAIN,c.com');
+		expect((await get('/a.com/flaky.list')).status).toBe(200);
+	});
+});
+
+describe('errors', () => {
+	it.each(['/', '/a.com', '/a.com/', '/favicon.ico', '/rules/geo/a.yaml', '/1.2.3.4/a.list', '/localhost/a.list', '/u@a.com/x', '/any.test/a.com/1.list'])(
+		'404 without fetching: %s',
+		async (path) => {
+			const seen = mock('DOMAIN,x.com');
+			expect((await get(path)).status).toBe(404);
+			expect(seen).toEqual([]);
+		},
+	);
+
+	it.each([
+		['upstream 404', 'x', { status: 404 }, 404],
+		['partial content', 'DOMAIN,a.com', { status: 206 }, 502],
+		['fetch failure', new Error('boom'), undefined, 502],
+		['invalid UTF-8', new Uint8Array([0x44, 0x2c, 0xff, 0x0a]), undefined, 422],
+		['no usable entries', 'PROCESS-NAME,a\nDOMAIN,a..b\n', undefined, 422],
+		['too many regexes', Array.from({ length: 70 }, (_, i) => `DOMAIN-REGEX,r${i}`).join('\n'), undefined, 422],
+		['a web page', '<html></html>', undefined, 422],
+		['empty', '', undefined, 422],
+	])('%s', async (_name, body, init, status) => {
+		mock(body, init);
+		expect((await get('/a.com/error.list')).status).toBe(status);
+	});
+
+	it('405', async () => {
+		const seen = mock('DOMAIN,x.com');
+		expect((await get('/a.com/1.list', { method: 'POST' })).status).toBe(405);
+		expect(seen).toEqual([]);
+	});
+
+	it('stops reading an oversized body without content-length', async () => {
+		let sent = 0;
+		mock(new ReadableStream({
+			pull(c) {
+				sent++;
+				c.enqueue(new Uint8Array(1024 * 1024).fill(10));
+			},
+		}));
+		expect((await get('/a.com/big.list')).status).toBe(422);
+		expect(sent).toBeLessThan(20);
 	});
 });

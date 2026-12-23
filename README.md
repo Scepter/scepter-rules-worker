@@ -1,15 +1,24 @@
 # scepter-rules-worker
 
-`.tmp/_worker.js` 的 Rust/wasm 版：代理 MetaCubeX/meta-rules-dat，`<dir>/scepter/<name>.yaml` 把 mihomo classical 列表（`/asn` 为裸 CIDR）转换成 Scepter 规则集文件（docs/design/rule-set.md 第 3、10 节）。
+把任意地址的规则列表转换成 Scepter 规则集文件（docs/design/rule-set.md 第 3、10 节）：
 
-转换的输出与原 JS 版逐字节相同（正文、`X-Scepter-Skipped`、422 文案、接受/拒绝的判断），只是把转换本身换成了 Rust。
+```
+https://assets.oxio.uno/<域名>[:端口]/<路径>[?查询]
+https://assets.oxio.uno/a.com/1.list   ->  转换 https://a.com/1.list
+```
+
+- 只用 HTTPS 拉取，不接受 IP 地址和本 Worker 自己的域名；不转发客户端的请求头。
+- 支持 mihomo classical 列表（`DOMAIN-SUFFIX,a.com`）和每行一个的裸 IP / CIDR，按第一条有效行有没有逗号区分。纯域名列表、`payload:` YAML、二进制格式还不支持，一般返回 422。
+- 跳过的条目汇总在文件开头的注释和 `X-Scepter-Skipped` 响应头里。
+- 上游最大 16 MiB；转换结果在边缘缓存 1 小时。
+- 谁都能调用，没有鉴权。
 
 ## 结构
 
-- `src/index.js`：原 `_worker.js`，路由、旧的行替换转换、缓存、ETag、错误处理都没改；转换改为调 wasm。另加了可选的 `UPSTREAM_ORIGIN` 变量，只给本地测试和测速用。
+- `src/index.js`：解析地址、拉取、缓存、ETag、错误处理。
 - `src/conv.js`：加载 wasm（裸 ABI，不用 wasm-bindgen）；启动时预热，让 V8 提前把转换函数编译到优化层。
-- `conv/`：Rust 转换器。`DOMAIN` / `DOMAIN-SUFFIX` 快路径用 wasm SIMD128，一次扫描同时完成分类、空 label 检查、找行尾和拷贝；其余行走通用路径，逐条照搬 JS 的语义。
-- `test/index.spec.js`：在 workerd 里把新旧两个 Worker 的响应逐个比较（状态码、全部响应头、正文字节）。
+- `conv/`：Rust 转换器。`DOMAIN` / `DOMAIN-SUFFIX` 快路径用 wasm SIMD128，一次扫描同时完成分类、空 label 检查、找行尾和拷贝；其余行走通用路径。
+- `test/index.spec.js`：在 workerd 里跑的测试。
 
 ## 命令
 
@@ -27,8 +36,7 @@ Cloudflare 自带的 Git 构建镜像没有 Rust，所以由 `.github/workflows/
 
 - 推到 `main` / `master` 时部署；PR 只编译和测试。
 - 仓库 secrets：`CLOUDFLARE_API_TOKEN`（用 "Edit Cloudflare Workers" 模板建）、`CLOUDFLARE_ACCOUNT_ID`。
-- Worker 自己的 `GH_TOKEN` 用 `npx wrangler secret put GH_TOKEN` 设一次，之后部署不会覆盖。
-- `wrangler.jsonc` 的 `name` 决定部署到哪个 Worker：要替换线上现有的那个，改成它的名字。
+- 路由在 Cloudflare 面板里配置（`assets.oxio.uno/*`），不写在 `wrangler.jsonc` 里。
 
 ## 测速（本机 M 系列，`geo/geosite/classical/cn.list`，2.9 MB，11 万行）
 
@@ -40,8 +48,6 @@ Cloudflare 自带的 Git 构建镜像没有 Rust，所以由 `.github/workflows/
 | geoip cn | 1.9–2.4 ms | 0.8–1.1 ms |
 
 sha256 用的仍是原生 WebCrypto，没改。新 isolate 的前一两次大转换跑在 V8 基线代码（Liftoff）上，所以 `conv.js` 在启动时先转换几遍约 65 KiB 的合成列表来触发分层编译；本地 workerd 里冷启动后第一个请求的墙钟从 13–19 ms 降到 10–12 ms（含本地拉取 3 MB 和 miniflare 代理）。
-
-安全修正：原 `_worker.js` 的 `buildGithubRawUrl` 会把请求路径拼进 URL，`/rules/https://raw.githubusercontent.com.evil.example/x` 会得到别的主机并带上 `GH_TOKEN`。这里只在最终 origin 恰好是 GitHub raw 时才带 token。
 
 已知差异：类型名里的非 ASCII 字符用 Rust 的 Unicode 表转大写。Node 26 的表更新，有约 20 个罕见字符（如 U+0277）大写结果不同，只影响 skipped 汇总里类型名的分组和写法；当前 workerd 与 Rust 一致。
 
